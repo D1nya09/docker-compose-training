@@ -1,0 +1,111 @@
+name: Docker Compose smoke test
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  compose:
+    name: Build and test website, MySQL, phpMyAdmin and PostgreSQL
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate compose file
+        run: docker compose config --quiet
+
+      - name: Build images
+        run: docker compose build
+
+      - name: Start the stack
+        run: docker compose up -d
+
+      - name: Wait for website and check database data
+        run: |
+          for attempt in $(seq 1 30); do
+            code=$(curl -sS -o app.html -w '%{http_code}' http://127.0.0.1:8001/ || true)
+            echo "Attempt $attempt: HTTP $code"
+            [ "$code" = "200" ] && break
+            sleep 5
+          done
+          test "$code" = "200"
+          grep -q 'Соединение с MySQL установлено' app.html
+          grep -q 'Соединение с PostgreSQL установлено' app.html
+          grep -q 'William' app.html
+          grep -q 'Алексей Волков' app.html
+          grep -q 'Мария Соколова' app.html
+          grep -q 'Иван Петров' app.html
+          echo 'BOTH DATABASES ARE DISPLAYED'
+
+      - name: Check containers and published ports
+        run: |
+          docker compose ps
+          docker compose ps --format json > compose-ps.jsonl
+
+      - name: Check PostgreSQL rows from psql
+        run: |
+          docker compose exec -T postgresql psql -U labuser -d labdb -Atc 'SELECT id, name, position FROM employees ORDER BY id;' | tee pg-rows.txt
+          test "$(wc -l < pg-rows.txt)" -eq 3
+
+      - name: Check phpMyAdmin is reachable
+        run: |
+          curl -sS -o pma.html -w 'phpMyAdmin HTTP %{http_code}\n' http://127.0.0.1:8000/
+          test -s pma.html
+
+      - name: Collect logs and page snapshot
+        if: always()
+        run: |
+          docker compose ps > compose-ps.txt || true
+          docker compose logs --no-color > compose.log || true
+
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: docker-lab-evidence
+          path: |
+            app.html
+            pma.html
+            compose-ps.txt
+            compose.log
+            pg-rows.txt
+          if-no-files-found: ignore
+
+      - name: Show logs on failure
+        if: failure()
+        run: docker compose logs --tail=200
+
+      - name: Stop the stack
+        if: always()
+        run: docker compose down -v
+
+  publish-postgres:
+    name: Publish custom PostgreSQL image
+    needs: compose
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push PostgreSQL image
+        run: |
+          docker build -t ghcr.io/d1nya09/docker-lab-postgres:1.0 -t ghcr.io/d1nya09/docker-lab-postgres:latest ./postgres
+          docker push ghcr.io/d1nya09/docker-lab-postgres:1.0
+          docker push ghcr.io/d1nya09/docker-lab-postgres:latest
